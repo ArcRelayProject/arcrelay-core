@@ -1,13 +1,18 @@
 use super::{content::clean_html_fragment, MAX_SAFE_HTML_SOURCE_BYTES};
 use crate::domain::clipboard::{ClipboardTextFormat, ClipboardTextPreview};
+use std::sync::LazyLock;
 
 fn detect_format(source: &str, is_html: bool) -> ClipboardTextFormat {
     let text = source.trim();
-    let html = regex::Regex::new(r"(?is)^<(?:!doctype\s+html|html\b|(?:p|div|h[1-6]|table|ul|ol|blockquote|pre|strong|em)\b[^>]*>.*</)").unwrap();
-    let markdown = regex::Regex::new(r"(?m)^(?:#{1,6} |```|~~~|> |[-*+] \S|[0-9]+\. \S)|\[[^\]\n]+\]\(https?://[^)]+\)|\*\*[^*\n]+\*\*|(?m)^\|?.+\|.+\n\|?\s*:?-{3,}").unwrap();
-    if is_html || html.is_match(text) {
+    static HTML: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?is)^<(?:!doctype\s+html|html\b|(?:p|div|h[1-6]|table|ul|ol|blockquote|pre|strong|em)\b[^>]*>.*</)").unwrap()
+    });
+    static MARKDOWN: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?m)^(?:#{1,6} |```|~~~|> |[-*+] \S|[0-9]+\. \S)|\[[^\]\n]+\]\(https?://[^)]+\)|\*\*[^*\n]+\*\*|(?m)^\|?.+\|.+\n\|?\s*:?-{3,}").unwrap()
+    });
+    if is_html || HTML.is_match(text) {
         ClipboardTextFormat::Html
-    } else if markdown.is_match(text) {
+    } else if MARKDOWN.is_match(text) {
         ClipboardTextFormat::Markdown
     } else {
         ClipboardTextFormat::Text

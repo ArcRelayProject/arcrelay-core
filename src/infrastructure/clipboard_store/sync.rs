@@ -8,15 +8,17 @@ impl SqliteClipboardStore {
         updated_by_device_id: &str,
     ) -> Result<bool, DbErr> {
         let existing = clipboard_entry::Entity::find()
+            .select_only()
+            .columns([
+                clipboard_entry::Column::SyncRevision,
+                clipboard_entry::Column::UpdatedByDeviceId,
+            ])
             .filter(clipboard_entry::Column::SyncId.eq(sync_id))
+            .into_tuple::<(i64, String)>()
             .one(&self.db)
             .await?;
-        Ok(existing.is_none_or(|existing| {
-            (revision, updated_by_device_id)
-                > (
-                    existing.sync_revision.max(0) as u64,
-                    existing.updated_by_device_id.as_str(),
-                )
+        Ok(existing.is_none_or(|(current, device)| {
+            (revision, updated_by_device_id) > (current.max(0) as u64, device.as_str())
         }))
     }
 
@@ -27,7 +29,7 @@ impl SqliteClipboardStore {
     ) -> Result<ClipboardSyncPage, DbErr> {
         let after = i64::try_from(after_local_id).unwrap_or(i64::MAX);
         let limit = limit.clamp(1, 200);
-        let mut models = clipboard_entry::Entity::find()
+        let mut models = summary_query()
             .filter(clipboard_entry::Column::Id.gt(after))
             .order_by_asc(clipboard_entry::Column::Id)
             .limit((limit + 1) as u64)

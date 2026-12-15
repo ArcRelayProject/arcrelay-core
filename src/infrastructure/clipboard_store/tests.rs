@@ -2526,3 +2526,164 @@ fn sensitive_rules_migration_preserves_existing_policy_and_protocol_updates() {
         assert!(!settings.private_keys && !settings.save_sensitive);
     });
 }
+
+#[tokio::test]
+async fn missing_cursor_excludes_ties_but_retains_neighbors_and_live_count() {
+    let store = timeline_fixture(5).await;
+    store
+        .db
+        .execute_unprepared(
+            "UPDATE clipboard_entries SET updated_at_ms=900 WHERE id=1;
+         UPDATE clipboard_entries SET updated_at_ms=1100 WHERE id=5;
+         DELETE FROM clipboard_entries WHERE id=3;
+         UPDATE clipboard_entries SET deleted=1 WHERE id=4;",
+        )
+        .await
+        .unwrap();
+    let cursor = ClipboardCursor {
+        id: 3,
+        sort_at_ms: 1000,
+    };
+    let older = store
+        .history(ClipboardQuery {
+            cursor: Some(cursor),
+            ..ClipboardQuery::recent(5)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        older.entries.iter().map(|item| item.id).collect::<Vec<_>>(),
+        [1]
+    );
+    let newer = timeline_page(
+        &store,
+        ClipboardTimelinePosition::NewerThan(cursor),
+        ClipboardSortBy::UpdatedAt,
+        5,
+    )
+    .await;
+    assert_eq!(
+        newer.entries.iter().map(|item| item.id).collect::<Vec<_>>(),
+        [5]
+    );
+    assert_eq!(newer.total_count, 3);
+}
+
+#[tokio::test]
+async fn replica_pages_seek_by_sync_id_when_timestamps_tie() {
+    let store = timeline_fixture(5).await;
+    store
+        .db
+        .execute_unprepared("UPDATE clipboard_entries SET sync_id=printf('%064x', 10-id)")
+        .await
+        .unwrap();
+    let mut cursor = None;
+    let mut ids = Vec::new();
+    loop {
+        let page = store.replica_page(cursor, 2).await.unwrap();
+        ids.extend(page.records.into_iter().map(|item| item.record.sync_id));
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(
+        ids,
+        (5..=9)
+            .rev()
+            .map(|n| format!("{n:064x}"))
+            .collect::<Vec<_>>()
+    );
+}
+
+/// Manual benchmark. Use the real migrations, SQLite triggers, projections and
+/// transaction boundaries, with synthetic metadata and no system clipboard.
+#[tokio::test]
+#[ignore = "large clipboard performance fixture"]
+async fn performance_large_history_timings() {
+    use std::time::Instant;
+    let store = SqliteClipboardStore::connect(None).await.unwrap();
+    store
+        .db
+        .execute(Statement::from_sql_and_values(
+            sea_orm::DbBackend::Sqlite,
+            "WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<100000)
+         INSERT INTO clipboard_entries (
+             id, kind, text_syntax, content_hash, sync_id, source_device_id,
+             source_device_name, updated_by_device_id, preview, search_text,
+             first_captured_at_ms, captured_at_ms, updated_at_ms,
+             size_bytes, storage_bytes, favorite_updated_by_device_id)
+         SELECT i,1,?,printf('%032x',i),printf('%064x',i),'local','Local','local',
+             'sample','sample',i,i,i,6,12,'local' FROM ids",
+            [encode_text_syntax(&ClipboardTextSyntax::Plain)
+                .unwrap()
+                .into()],
+        ))
+        .await
+        .unwrap();
+
+    let mut samples = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    for round in 0..=21 {
+        let id = 10000 + round * 73;
+        let cursor = ClipboardCursor {
+            id,
+            sort_at_ms: id as i64,
+        };
+        let start = Instant::now();
+        let first = store.history(ClipboardQuery::recent(60)).await.unwrap();
+        let first_time = start.elapsed();
+        assert_eq!(first.entries[0].id, 100000);
+        let start = Instant::now();
+        let page = store
+            .history(ClipboardQuery {
+                cursor: Some(cursor),
+                ..ClipboardQuery::recent(60)
+            })
+            .await
+            .unwrap();
+        let page_time = start.elapsed();
+        assert_eq!(page.entries[59].id, id - 60);
+        let start = Instant::now();
+        let timeline = store
+            .timeline(ClipboardTimelineQuery {
+                position: ClipboardTimelinePosition::AroundId(id),
+                sort_by: ClipboardSortBy::UpdatedAt,
+                limit: 30,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let timeline_time = start.elapsed();
+        assert_eq!(timeline.entries[30].id, id);
+        assert_eq!(timeline.total_count, 100000);
+        let start = Instant::now();
+        let replica = store
+            .replica_page(
+                Some(ClipboardReplicaCursor {
+                    captured_at_ms: id as i64,
+                    sync_id: format!("{id:064x}"),
+                }),
+                100,
+            )
+            .await
+            .unwrap();
+        let replica_time = start.elapsed();
+        assert_eq!(replica.records[99].record.captured_at_ms, id as i64 - 100);
+        if round > 0 {
+            for (sample, elapsed) in
+                samples
+                    .iter_mut()
+                    .zip([first_time, page_time, timeline_time, replica_time])
+            {
+                sample.push(elapsed);
+            }
+        }
+    }
+    for (name, mut times) in ["first", "deep", "around", "replica"]
+        .into_iter()
+        .zip(samples)
+    {
+        times.sort();
+        println!("{name}: p50={:?} p95={:?}", times[10], times[19]);
+    }
+}

@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use chrono::{TimeZone, Utc};
-use sea_orm::sea_query::{Expr, ExprTrait, OnConflict, Order, SimpleExpr};
+use sea_orm::sea_query::{Expr, OnConflict, Order, SimpleExpr};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, Condition, ConnectOptions, ConnectionTrait,
     Database, DatabaseConnection, DbErr, EntityTrait, FromQueryResult, IntoActiveModel, Iterable,
@@ -439,16 +439,22 @@ fn base_model_to_sync_record(
     }))
 }
 
-fn cursor_condition(cursor: ClipboardCursor, sort_by: ClipboardSortBy) -> Condition {
+// Match the composite indexes in ReplicaStateMigration. A disjunction of
+// timestamp and tie-break comparisons can scan every preceding page in SQLite.
+fn cursor_condition(cursor: ClipboardCursor, sort_by: ClipboardSortBy, newer: bool) -> SimpleExpr {
     let id = i64::try_from(cursor.id).unwrap_or(i64::MAX);
-    let sort_expression = sort_expression(sort_by);
-    Condition::any()
-        .add(sort_expression.clone().lt(cursor.sort_at_ms))
-        .add(
-            Condition::all()
-                .add(sort_expression.eq(cursor.sort_at_ms))
-                .add(Expr::col(clipboard_entry::Column::SyncId).lt(cursor_sync_id(id))),
-        )
+    let key = Expr::tuple([
+        sort_expression(sort_by),
+        Expr::col(clipboard_entry::Column::SyncId).into(),
+    ]);
+    // The local ID may have disappeared since the last page. A NULL subquery
+    // still admits strictly different timestamps, but excludes ties as before.
+    let boundary = Expr::tuple([Expr::value(cursor.sort_at_ms), cursor_sync_id(id)]);
+    if newer {
+        key.gt(boundary)
+    } else {
+        key.lt(boundary)
+    }
 }
 
 // Public legacy cursors address a local row; resolve its replicated identity

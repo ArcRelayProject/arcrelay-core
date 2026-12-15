@@ -7,21 +7,6 @@ fn boundary(model: &clipboard_entry::Model, sort_by: ClipboardSortBy) -> Clipboa
     }
 }
 
-fn timeline_condition(cursor: ClipboardCursor, sort_by: ClipboardSortBy, newer: bool) -> Condition {
-    if !newer {
-        return cursor_condition(cursor, sort_by);
-    }
-    let id = i64::try_from(cursor.id).unwrap_or(i64::MAX);
-    let time = sort_expression(sort_by);
-    Condition::any()
-        .add(time.clone().gt(cursor.sort_at_ms))
-        .add(
-            Condition::all()
-                .add(time.eq(cursor.sort_at_ms))
-                .add(Expr::col(clipboard_entry::Column::SyncId).gt(cursor_sync_id(id))),
-        )
-}
-
 async fn side<C: ConnectionTrait>(
     db: &C,
     cursor: ClipboardCursor,
@@ -34,7 +19,7 @@ async fn side<C: ConnectionTrait>(
     let order = if newer { Order::Asc } else { Order::Desc };
     let mut models = summary_query()
         .filter(clipboard_entry::Column::Deleted.eq(false))
-        .filter(timeline_condition(cursor, sort_by, newer))
+        .filter(cursor_condition(cursor, sort_by, newer))
         .order_by(sort_expression(sort_by), order.clone())
         .order_by(clipboard_entry::Column::SyncId, order)
         .limit(limit as u64)
@@ -58,7 +43,7 @@ async fn continuation<C: ConnectionTrait>(
         .select_only()
         .column(clipboard_entry::Column::Id)
         .filter(clipboard_entry::Column::Deleted.eq(false))
-        .filter(timeline_condition(cursor, sort_by, newer))
+        .filter(cursor_condition(cursor, sort_by, newer))
         .into_tuple::<i64>()
         .one(db)
         .await?
@@ -103,10 +88,7 @@ impl SqliteClipboardStore {
         };
         let newer_cursor = continuation(&db, models.first(), query.sort_by, true).await?;
         let older_cursor = continuation(&db, models.last(), query.sort_by, false).await?;
-        let total_count = clipboard_entry::Entity::find()
-            .filter(clipboard_entry::Column::Deleted.eq(false))
-            .count(&db)
-            .await?;
+        let total_count = Self::item_count(&db).await?;
         let revision = clipboard_state::Entity::find_by_id(STATE_ID)
             .one(&db)
             .await?

@@ -43,18 +43,40 @@ impl ClipboardSensitiveSettings {
         Ok(())
     }
 
+    fn matches_custom_keyword(&self, value: &str) -> bool {
+        if self.custom_keywords.is_empty() {
+            return false;
+        }
+        let mut keywords = self
+            .custom_keywords
+            .iter()
+            .filter(|word| !word.trim().is_empty());
+        // Avoid building a matcher for short clips. For documents, search all
+        // literal keywords together, retaining the original ASCII-only folding.
+        let scan_bytes = value.len().saturating_mul(self.custom_keywords.len());
+        if value.len() > 4096 && scan_bytes >= 32 * 1024 {
+            if let Ok(matcher) = aho_corasick::AhoCorasick::builder()
+                .ascii_case_insensitive(true)
+                .build(keywords.clone())
+            {
+                return matcher.is_match(value);
+            }
+        }
+        // A matcher construction error must never disable a configured rule.
+        keywords.any(|keyword| {
+            value
+                .as_bytes()
+                .windows(keyword.len())
+                .any(|part| part.eq_ignore_ascii_case(keyword.as_bytes()))
+        })
+    }
+
     /// Returns a rule identifier only, never the matched value.
     pub fn matching_rule(&self, value: &str) -> Option<&'static str> {
         if !self.enabled {
             return None;
         }
-        if self.custom_keywords.iter().any(|keyword| {
-            !keyword.trim().is_empty()
-                && value
-                    .as_bytes()
-                    .windows(keyword.len())
-                    .any(|part| part.eq_ignore_ascii_case(keyword.as_bytes()))
-        }) {
+        if self.matches_custom_keyword(value) {
             return Some("custom_keyword");
         }
         let text = value.trim();
@@ -198,6 +220,58 @@ mod tests {
             settings.matching_rule("内部资料 password=actual-value-1234"),
             None
         );
+    }
+
+    #[test]
+    fn document_keyword_matching_preserves_literal_and_ascii_case_semantics() {
+        let settings = ClipboardSensitiveSettings {
+            custom_keywords: vec![
+                "".into(),
+                "ÄBC".into(),
+                "保密[.*]".into(),
+                "Only-Here".into(),
+            ],
+            ..Default::default()
+        };
+        for suffix in [
+            "äbc",
+            "Äbc",
+            "保密内容",
+            "保密[.*]",
+            "only-HERE",
+            "unrelated",
+        ] {
+            let long = format!("{}{}", "ordinary text\n".repeat(10_000), suffix);
+            assert_eq!(
+                settings.matching_rule(&long),
+                settings.matching_rule(suffix)
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "clipboard literal matching performance fixture"]
+    fn performance_document_keyword_timings() {
+        use std::{hint::black_box, time::Instant};
+        let text = "Project notes. Review design and functionality.\n".repeat(1_048_576 / 47);
+        for count in [1, 10, 100] {
+            let settings = ClipboardSensitiveSettings {
+                custom_keywords: (1..=count).map(|n| format!("restricted-{n}")).collect(),
+                ..Default::default()
+            };
+            let mut samples = Vec::new();
+            for round in 0..=11 {
+                let start = Instant::now();
+                let matched = settings.matching_rule(black_box(&text));
+                let elapsed = start.elapsed();
+                assert_eq!(matched, None);
+                if round > 0 {
+                    samples.push(elapsed);
+                }
+            }
+            samples.sort();
+            println!("{count} rules, {} bytes: p50={:?}", text.len(), samples[5]);
+        }
     }
 
     #[test]

@@ -10,15 +10,14 @@ impl SqliteClipboardStore {
         let mut query = summary_query()
             .filter(clipboard_entry::Column::Kind.ne(kind_to_i32(ClipboardContentKind::Files)));
         if let Some(cursor) = cursor {
-            query = query.filter(
-                Condition::any()
-                    .add(clipboard_entry::Column::CapturedAtMs.lt(cursor.captured_at_ms))
-                    .add(
-                        Condition::all()
-                            .add(clipboard_entry::Column::CapturedAtMs.eq(cursor.captured_at_ms))
-                            .add(clipboard_entry::Column::SyncId.lt(cursor.sync_id)),
-                    ),
-            );
+            let key = Expr::tuple([
+                Expr::col(clipboard_entry::Column::CapturedAtMs).into(),
+                Expr::col(clipboard_entry::Column::SyncId).into(),
+            ]);
+            query = query.filter(key.lt(Expr::tuple([
+                Expr::value(cursor.captured_at_ms),
+                Expr::value(cursor.sync_id),
+            ])));
         }
         let mut models = query
             .order_by_desc(clipboard_entry::Column::CapturedAtMs)

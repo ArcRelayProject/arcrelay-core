@@ -343,7 +343,7 @@ impl SqliteClipboardStore {
             None
         };
         if let Some(cursor) = query.cursor {
-            finder = finder.filter(cursor_condition(cursor, query.sort_by));
+            finder = finder.filter(cursor_condition(cursor, query.sort_by, false));
         }
         let sort_expression = sort_expression(query.sort_by);
         let mut models = finder
