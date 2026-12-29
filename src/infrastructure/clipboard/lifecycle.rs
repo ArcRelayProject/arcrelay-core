@@ -61,12 +61,80 @@ impl Drop for ClipboardWorkers {
 mod tests {
     use super::*;
     #[test]
+    fn capture_gate_obeys_startup_and_committed_history_policy_without_tokio() {
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("clipboard.sqlite3");
+        let open = |history_enabled| {
+            let (tx, _) = mpsc::channel();
+            let workers = ClipboardWorkers::new(tx.clone());
+            let db = start_database_worker(
+                Some(path.clone()),
+                history_enabled,
+                tokio::sync::broadcast::channel(1).0,
+                tokio::sync::broadcast::channel(1).0,
+                tx,
+                &workers,
+            )
+            .unwrap();
+            (workers, db)
+        };
+        let stop = |workers: ClipboardWorkers| {
+            workers.stop();
+            for thread in workers.threads.lock().unwrap().drain(..) {
+                thread.join().unwrap();
+            }
+        };
+
+        let (workers, db) = open(Some(false));
+        assert!(!db.capture_enabled.load(Ordering::Acquire));
+        let mut policy = blocking_database_request(&db, DbCommand::Policy).unwrap();
+        assert!(!policy.history_enabled);
+        let revision = blocking_database_request(&db, DbCommand::Revision).unwrap();
+        stop(workers);
+
+        // A restart with no host override honors the persisted setting.
+        let (workers, db) = open(None);
+        assert!(!db.capture_enabled.load(Ordering::Acquire));
+        let (changed, events) = mpsc::sync_channel(1);
+        let mut handler = HostClipboardHandler {
+            changed,
+            capture_enabled: db.capture_enabled.clone(),
+        };
+        handler.on_clipboard_change();
+        assert!(events.try_recv().is_err());
+        assert_eq!(
+            blocking_database_request(&db, DbCommand::Revision).unwrap(),
+            revision
+        );
+        policy.history_enabled = true;
+        blocking_database_request(&db, |response| {
+            DbCommand::UpdatePolicy(policy, db.capture_enabled.clone(), response)
+        })
+        .unwrap();
+        handler.on_clipboard_change();
+        assert!(events.try_recv().is_ok());
+        stop(workers);
+
+        // A host preference overrides a stale 'enabled' database on startup.
+        let (workers, db) = open(Some(false));
+        assert!(!db.capture_enabled.load(Ordering::Acquire));
+        assert!(
+            !blocking_database_request(&db, DbCommand::Policy)
+                .unwrap()
+                .history_enabled
+        );
+        stop(workers);
+    }
+
+    #[test]
     fn worker_owner_stops_without_a_tokio_context() {
         assert!(tokio::runtime::Handle::try_current().is_err());
         let (tx, rx) = mpsc::channel();
         let workers = ClipboardWorkers::new(tx.clone());
         let stopped = workers.stopping.subscribe();
         start_database_worker(
+            None,
             None,
             tokio::sync::broadcast::channel(1).0,
             tokio::sync::broadcast::channel(1).0,

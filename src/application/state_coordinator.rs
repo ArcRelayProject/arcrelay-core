@@ -143,16 +143,30 @@ impl StateCoordinator {
 
     /// Start once on the long-lived runtime. Repeated calls are harmless.
     pub fn start(self: &Arc<Self>) {
+        self.start_workers(true);
+    }
+
+    /// Serve clipboard subscriptions without installing unrelated desktop
+    /// samplers, media notifications, or window focus observers.
+    pub fn start_clipboard_only(self: &Arc<Self>) {
+        self.start_workers(false);
+    }
+
+    fn start_workers(&self, monitor_desktop: bool) {
         self.tasks.start(|| {
             let mut tasks = Vec::new();
-            let state = self.state.clone();
-            tasks.push(tokio::spawn(async move { state.system_loop().await }));
-            let state = self.state.clone();
-            tasks.push(tokio::spawn(async move { state.media_loop().await }));
-            let state = self.state.clone();
-            tasks.push(tokio::spawn(async move { state.window_focus_loop().await }));
-            let state = self.state.clone();
-            tasks.push(tokio::spawn(async move { state.clipboard_loop().await }));
+            if monitor_desktop {
+                let state = self.state.clone();
+                tasks.push(tokio::spawn(async move { state.system_loop().await }));
+                let state = self.state.clone();
+                tasks.push(tokio::spawn(async move { state.media_loop().await }));
+                let state = self.state.clone();
+                tasks.push(tokio::spawn(async move { state.window_focus_loop().await }));
+            }
+            if self.service.clipboard.is_active() {
+                let state = self.state.clone();
+                tasks.push(tokio::spawn(async move { state.clipboard_loop().await }));
+            }
             tasks
         });
     }
@@ -600,6 +614,10 @@ impl CoordinatorState {
     }
 
     pub fn subscribe_clipboard(&self) -> watch::Receiver<Option<Arc<Versioned<ClipboardState>>>> {
+        if !self.service.clipboard.is_active() {
+            // Closed from creation, even if an adapter forgot to check availability.
+            return watch::channel(None).1;
+        }
         let receiver = self.clipboard_tx.subscribe();
         self.clipboard_interest.notify_one();
         receiver

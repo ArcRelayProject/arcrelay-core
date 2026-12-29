@@ -2,18 +2,14 @@ use crate::domain::window_manager::*;
 use crate::error::{Error, Result};
 #[cfg(target_os = "windows")]
 pub struct NativeWindowManager {
-    change_tx: tokio::sync::broadcast::Sender<()>,
-    notifications_available: bool,
+    notifications: crate::infrastructure::notifications::Notifications,
 }
 
 #[cfg(target_os = "windows")]
 impl NativeWindowManager {
     pub fn new() -> Self {
-        let (change_tx, _) = tokio::sync::broadcast::channel(64);
-        let notifications_available = win_impl::start_window_event_watcher(change_tx.clone());
         Self {
-            change_tx,
-            notifications_available,
+            notifications: Default::default(),
         }
     }
 }
@@ -375,8 +371,7 @@ mod win_impl {
     #[async_trait::async_trait]
     impl WindowManagerRepository for NativeWindowManager {
         fn subscribe_changes(&self) -> Option<tokio::sync::broadcast::Receiver<()>> {
-            self.notifications_available
-                .then(|| self.change_tx.subscribe())
+            self.notifications.subscribe(start_window_event_watcher)
         }
 
         fn focused_app_name_now(&self) -> Result<String> {

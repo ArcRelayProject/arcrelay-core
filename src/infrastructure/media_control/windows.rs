@@ -2,18 +2,14 @@ use crate::domain::media_control::*;
 use crate::error::{Error, Result};
 #[cfg(target_os = "windows")]
 pub struct NativeMediaControl {
-    change_tx: tokio::sync::broadcast::Sender<()>,
-    notifications_available: bool,
+    notifications: crate::infrastructure::notifications::Notifications,
 }
 
 #[cfg(target_os = "windows")]
 impl NativeMediaControl {
     pub fn new() -> Self {
-        let (change_tx, _) = tokio::sync::broadcast::channel(64);
-        let notifications_available = win_media_events::start(change_tx.clone());
         Self {
-            change_tx,
-            notifications_available,
+            notifications: Default::default(),
         }
     }
 
@@ -47,8 +43,7 @@ impl NativeMediaControl {
 #[async_trait::async_trait]
 impl MediaControlRepository for NativeMediaControl {
     fn subscribe_changes(&self) -> Option<tokio::sync::broadcast::Receiver<()>> {
-        self.notifications_available
-            .then(|| self.change_tx.subscribe())
+        self.notifications.subscribe(win_media_events::start)
     }
 
     async fn playback_info(&self) -> Result<Option<PlaybackInfo>> {

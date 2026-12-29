@@ -407,7 +407,35 @@ pub(super) fn lock_capture_state(
         .map_err(|_| Error::Clipboard("clipboard capture lock poisoned".into()))
 }
 
+pub(super) fn private_format(format: &str) -> bool {
+    matches!(
+        format,
+        PRIVATE_MARKER
+            | "org.nspasteboard.ConcealedType"
+            | "ExcludeClipboardContentFromMonitorProcessing"
+    )
+}
+
 pub(super) fn capture_payload(context: &ClipboardContext) -> Result<Option<ClipboardPayload>> {
+    // A different product may have left a private write on the clipboard
+    // before this process started. Apply the same exclusions as live captures.
+    let is_private = || {
+        context
+            .available_formats()
+            .map(|formats| formats.iter().any(|format| private_format(format)))
+            .map_err(|_| Error::Clipboard("clipboard formats unavailable".into()))
+    };
+    if is_private()? {
+        return Ok(None);
+    }
+    let payload = read_payload(context)?;
+    if payload.is_some() && is_private()? {
+        return Ok(None);
+    }
+    Ok(payload)
+}
+
+fn read_payload(context: &ClipboardContext) -> Result<Option<ClipboardPayload>> {
     if context.has(ContentFormat::Files) {
         if let Ok(files) = context.get_files() {
             if !files.is_empty() {

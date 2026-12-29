@@ -15,21 +15,12 @@ pub(super) fn run_clipboard_capture_worker(worker: ClipboardCaptureWorker) {
     while changed.recv().is_ok() {
         std::thread::sleep(Duration::from_millis(20));
         while changed.try_recv().is_ok() {}
+        if !db.capture_enabled.load(Ordering::Acquire) {
+            continue;
+        }
         let result = (|| -> Result<()> {
             let _work = capture_work(&context, &resources)?;
             let mut state = lock_capture_state(&capture_state)?;
-            if context
-                .available_formats()
-                .map_err(|_| Error::Clipboard("clipboard formats unavailable".into()))?
-                .iter()
-                .any(|f| {
-                    f == PRIVATE_MARKER
-                        || f == "org.nspasteboard.ConcealedType"
-                        || f == "ExcludeClipboardContentFromMonitorProcessing"
-                })
-            {
-                return Ok(());
-            }
             #[cfg(target_os = "macos")]
             let stamp = macos::stamp();
             #[cfg(target_os = "macos")]
@@ -53,18 +44,6 @@ pub(super) fn run_clipboard_capture_worker(worker: ClipboardCaptureWorker) {
             let origin = stamp.origin;
             #[cfg(not(target_os = "macos"))]
             if origin != external_clipboard_origin(&context) {
-                return Ok(());
-            }
-            if context
-                .available_formats()
-                .map_err(|_| Error::Clipboard("clipboard formats unavailable".into()))?
-                .iter()
-                .any(|f| {
-                    f == PRIVATE_MARKER
-                        || f == "org.nspasteboard.ConcealedType"
-                        || f == "ExcludeClipboardContentFromMonitorProcessing"
-                })
-            {
                 return Ok(());
             }
             let fingerprints = clipboard_fingerprints_reusing(&payload, state.current.as_ref());
@@ -116,6 +95,7 @@ pub(super) fn run_clipboard_capture_worker(worker: ClipboardCaptureWorker) {
 
 pub(super) fn start_database_worker(
     database_path: Option<PathBuf>,
+    history_enabled: Option<bool>,
     change_tx: tokio::sync::broadcast::Sender<()>,
     capture_tx: tokio::sync::broadcast::Sender<ClipboardCaptureEvent>,
     ocr_job_tx: mpsc::Sender<Option<OcrJob>>,
@@ -124,6 +104,9 @@ pub(super) fn start_database_worker(
     let (tx, mut rx) = tokio_mpsc::channel::<DbCommand>(64);
     let (reads, mut read_rx) = tokio_mpsc::channel::<DbCommand>(64);
     let mut stopping = workers.stopping.subscribe();
+    // Do not let a stale database default admit a capture before host settings
+    // are applied. The worker owns the runtime and pool for their full lifetime.
+    let (ready_tx, ready_rx) = mpsc::sync_channel(1);
     let thread = std::thread::Builder::new()
         .name("arcrelay-clipboard-database".into())
         .spawn(move || {
@@ -138,17 +121,26 @@ pub(super) fn start_database_worker(
                 }
             };
             runtime.block_on(async move {
-                let store = match SqliteClipboardStore::connect(database_path.as_deref()).await {
-                    Ok(store) => store,
+                let opened = async {
+                    let store = SqliteClipboardStore::connect(database_path.as_deref()).await?;
+                    let mut policy = store.policy().await?;
+                    if let Some(enabled) = history_enabled.filter(|enabled| *enabled != policy.history_enabled) {
+                        policy.history_enabled = enabled;
+                        store.update_policy(policy.clone()).await?;
+                    }
+                    let reader = Arc::new(store.reader(database_path.as_deref()).await?);
+                    Ok::<_, sea_orm::DbErr>((store, reader, policy.history_enabled))
+                }.await;
+                let (store, reader, enabled) = match opened {
+                    Ok(ports) => ports,
                     Err(error) => {
-                        warn!(%error, "failed to open clipboard database");
+                        let _ = ready_tx.send(Err(db_error(error)));
                         return;
                     }
                 };
-                let reader = match store.reader(database_path.as_deref()).await {
-                    Ok(reader) => Arc::new(reader),
-                    Err(error) => { warn!(%error, "failed to open clipboard query connection"); return; }
-                };
+                if ready_tx.send(Ok(enabled)).is_err() {
+                    return;
+                }
                 let read_changes = change_tx.clone();
                 let read_captures = capture_tx.clone();
                 let read_ocr = ocr_job_tx.clone();
@@ -228,7 +220,14 @@ pub(super) fn start_database_worker(
         })
         .map_err(|error| Error::Clipboard(format!("start database worker: {error}")))?;
     workers.track(thread);
-    Ok(DbClient { tx, reads })
+    let enabled = ready_rx
+        .recv()
+        .map_err(|_| Error::Clipboard("clipboard database startup failed".into()))??;
+    Ok(DbClient {
+        tx,
+        reads,
+        capture_enabled: Arc::new(AtomicBool::new(enabled)),
+    })
 }
 
 pub(super) async fn handle_database_command(
@@ -464,9 +463,12 @@ pub(super) async fn handle_database_command(
             }
             let _ = response.send(result);
         }
-        DbCommand::UpdatePolicy(policy, response) => {
+        DbCommand::UpdatePolicy(policy, capture_enabled, response) => {
+            let enabled = policy.history_enabled;
             let result = store.update_policy(policy).await.map_err(db_error);
             if result.is_ok() {
+                // Publish in commit order even when the original caller was cancelled.
+                capture_enabled.store(enabled, Ordering::Release);
                 let _ = change_tx.send(());
             }
             let _ = response.send(result);
@@ -783,6 +785,7 @@ pub(super) fn start_watcher(
     workers: &ClipboardWorkers,
 ) -> bool {
     let (source_device_id, source_device_name) = source_device;
+    let capture_enabled = db.capture_enabled.clone();
     let (changed_tx, changed_rx) = mpsc::sync_channel(1);
     let (capture_ready_tx, capture_ready_rx) = mpsc::sync_channel(1);
     let capture_worker = std::thread::Builder::new()
@@ -838,6 +841,7 @@ pub(super) fn start_watcher(
                 }
             };
             watcher.add_handler(HostClipboardHandler {
+                capture_enabled,
                 changed: changed_tx,
             });
             if ready_tx.send(Some(watcher.get_shutdown_channel())).is_err() {

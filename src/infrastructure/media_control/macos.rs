@@ -7,8 +7,7 @@ use crate::error::{Error, Result};
 pub struct NativeMediaControl {
     sample_cache: std::sync::Mutex<Option<(std::time::Instant, MacMediaSample)>>,
     sample_gate: tokio::sync::Mutex<()>,
-    change_tx: tokio::sync::broadcast::Sender<()>,
-    notifications_available: bool,
+    notifications: crate::infrastructure::notifications::Notifications,
 }
 
 #[cfg(target_os = "macos")]
@@ -23,13 +22,10 @@ struct MacMediaSample {
 #[cfg(target_os = "macos")]
 impl NativeMediaControl {
     pub fn new() -> Self {
-        let (change_tx, _) = tokio::sync::broadcast::channel(64);
-        let notifications_available = mac_media_events::start(change_tx.clone());
         Self {
             sample_cache: std::sync::Mutex::new(None),
             sample_gate: tokio::sync::Mutex::new(()),
-            change_tx,
-            notifications_available,
+            notifications: Default::default(),
         }
     }
 
@@ -252,8 +248,7 @@ $.CGEventPost(0,e2.CGEvent);"#,
 #[async_trait::async_trait]
 impl MediaControlRepository for NativeMediaControl {
     fn subscribe_changes(&self) -> Option<tokio::sync::broadcast::Receiver<()>> {
-        self.notifications_available
-            .then(|| self.change_tx.subscribe())
+        self.notifications.subscribe(mac_media_events::start)
     }
 
     async fn playback_info(&self) -> Result<Option<PlaybackInfo>> {

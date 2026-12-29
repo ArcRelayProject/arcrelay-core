@@ -12,8 +12,7 @@ use crate::error::{Error, Result};
 pub struct NativeWindowManager {
     thumbnail_cache:
         std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u32, CachedThumbnail>>>,
-    change_tx: tokio::sync::broadcast::Sender<()>,
-    notifications_available: bool,
+    notifications: crate::infrastructure::notifications::Notifications,
 }
 
 #[cfg(target_os = "macos")]
@@ -609,14 +608,11 @@ mod mac_events {
 #[cfg(target_os = "macos")]
 impl NativeWindowManager {
     pub fn new() -> Self {
-        let (change_tx, _) = tokio::sync::broadcast::channel(64);
-        let notifications_available = mac_events::start(change_tx.clone());
         Self {
             thumbnail_cache: std::sync::Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),
-            change_tx,
-            notifications_available,
+            notifications: Default::default(),
         }
     }
 }
@@ -625,8 +621,7 @@ impl NativeWindowManager {
 #[async_trait::async_trait]
 impl WindowManagerRepository for NativeWindowManager {
     fn subscribe_changes(&self) -> Option<tokio::sync::broadcast::Receiver<()>> {
-        self.notifications_available
-            .then(|| self.change_tx.subscribe())
+        self.notifications.subscribe(mac_events::start)
     }
 
     fn focused_app_name_now(&self) -> Result<String> {

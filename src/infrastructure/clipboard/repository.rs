@@ -204,8 +204,10 @@ impl ClipboardRepository for NativeClipboard {
     }
 
     async fn update_policy(&self, policy: ClipboardPolicy) -> Result<()> {
-        self.request(|response| DbCommand::UpdatePolicy(policy, response))
-            .await
+        self.request(|response| {
+            DbCommand::UpdatePolicy(policy, self.db.capture_enabled.clone(), response)
+        })
+        .await
     }
 
     async fn set_ephemeral_text(&self, content: &str) -> Result<String> {

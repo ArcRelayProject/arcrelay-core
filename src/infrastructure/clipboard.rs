@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -200,7 +201,7 @@ enum DbCommand {
         u64,
         DbResponse<(ClipboardPayload, String, ClipboardContentKind)>,
     ),
-    UpdatePolicy(ClipboardPolicy, DbResponse<()>),
+    UpdatePolicy(ClipboardPolicy, Arc<AtomicBool>, DbResponse<()>),
     Delete(u64, String, DbResponse<Option<ClipboardSyncRecord>>),
     SetFavorite(u64, bool, String, DbResponse<Option<ClipboardSyncRecord>>),
     Labels(DbResponse<Vec<ClipboardLabel>>),
@@ -280,6 +281,7 @@ impl DbCommand {
 
 #[derive(Clone)]
 struct DbClient {
+    capture_enabled: Arc<AtomicBool>,
     tx: tokio_mpsc::Sender<DbCommand>,
     reads: tokio_mpsc::Sender<DbCommand>,
 }
@@ -345,8 +347,44 @@ impl NativeClipboard {
         local_device_name: String,
         resources: Arc<arcrelay_content::ContentResources>,
     ) -> Result<Self> {
-        let context = ClipboardContext::new()
-            .map_err(|error| Error::Clipboard(format!("initialize clipboard: {error}")))?;
+        Self::open(
+            database_path,
+            source_provider,
+            local_device_id,
+            local_device_name,
+            resources,
+            None,
+        )
+    }
+
+    /// Resolve the host's capture preference before inspecting the system clipboard.
+    /// A host without clipboard ownership should use an inactive application service.
+    pub fn with_resources_and_history(
+        database_path: Option<PathBuf>,
+        source_provider: Arc<dyn WindowManagerRepository>,
+        local_device_id: String,
+        local_device_name: String,
+        resources: Arc<arcrelay_content::ContentResources>,
+        history_enabled: bool,
+    ) -> Result<Self> {
+        Self::open(
+            database_path,
+            source_provider,
+            local_device_id,
+            local_device_name,
+            resources,
+            Some(history_enabled),
+        )
+    }
+
+    fn open(
+        database_path: Option<PathBuf>,
+        source_provider: Arc<dyn WindowManagerRepository>,
+        local_device_id: String,
+        local_device_name: String,
+        resources: Arc<arcrelay_content::ContentResources>,
+        history_enabled: Option<bool>,
+    ) -> Result<Self> {
         let (change_tx, _) = tokio::sync::broadcast::channel(32);
         let (capture_tx, _) = tokio::sync::broadcast::channel(16);
         let (sync_tx, _) = tokio::sync::broadcast::channel(128);
@@ -355,11 +393,14 @@ impl NativeClipboard {
         let workers = ClipboardWorkers::new(ocr_job_tx.clone());
         let db = start_database_worker(
             database_path,
+            history_enabled,
             change_tx.clone(),
             capture_tx.clone(),
             ocr_job_tx.clone(),
             &workers,
         )?;
+        let context = ClipboardContext::new()
+            .map_err(|error| Error::Clipboard(format!("initialize clipboard: {error}")))?;
         start_ocr_worker(
             Arc::new(ClipboardOcr::with_resources(resources.clone())),
             ocr_job_rx,
@@ -369,7 +410,7 @@ impl NativeClipboard {
         )?;
         let capture_state = Arc::new(Mutex::new(ClipboardCaptureState::default()));
 
-        {
+        if db.capture_enabled.load(Ordering::Acquire) {
             let _work = capture_work(&context, &resources)?;
             if let Ok(Some(payload)) = capture_payload(&context) {
                 let fingerprints = clipboard_fingerprints(&payload);
@@ -380,17 +421,22 @@ impl NativeClipboard {
                     .current = Some(fingerprints);
                 let source_app = detect_source_application(&context, source_provider.as_ref());
                 let summary = summarize(&payload, source_app);
-                db.blocking_send(DbCommand::Store {
-                    payload,
-                    content_hash,
-                    summary,
-                    touch_existing: false,
-                    source_device_id: local_device_id.clone(),
-                    source_device_name: local_device_name.clone(),
-                    live: false,
-                    capture_origin: None,
-                    response: None,
-                })?;
+                // The owner has not been published yet. This is the first write.
+                db.tx
+                    .try_send(DbCommand::Store {
+                        payload,
+                        content_hash,
+                        summary,
+                        touch_existing: false,
+                        source_device_id: local_device_id.clone(),
+                        source_device_name: local_device_name.clone(),
+                        live: false,
+                        capture_origin: None,
+                        response: None,
+                    })
+                    .map_err(|_| {
+                        Error::Clipboard("failed to enqueue initial clipboard capture".into())
+                    })?;
             }
         }
         start_watcher(
@@ -558,6 +604,7 @@ impl NativeClipboard {
 }
 
 struct HostClipboardHandler {
+    capture_enabled: Arc<AtomicBool>,
     changed: mpsc::SyncSender<()>,
 }
 
@@ -566,7 +613,9 @@ impl ClipboardHandler for HostClipboardHandler {
         // A capacity-one channel is an intentional latest-event queue. The
         // platform callback never waits for capture, parsing, image encoding,
         // or SQLite; bursts are coalesced while the worker is busy.
-        let _ = self.changed.try_send(());
+        if self.capture_enabled.load(Ordering::Acquire) {
+            let _ = self.changed.try_send(());
+        }
     }
 }
 

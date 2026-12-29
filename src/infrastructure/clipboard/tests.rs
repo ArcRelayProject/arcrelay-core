@@ -27,9 +27,24 @@ fn unchanged_image_reuses_fingerprint_but_changed_content_does_not() {
 }
 
 #[test]
+fn startup_and_live_captures_exclude_private_formats() {
+    for marker in [
+        PRIVATE_MARKER,
+        "org.nspasteboard.ConcealedType",
+        "ExcludeClipboardContentFromMonitorProcessing",
+    ] {
+        assert!(private_format(marker));
+    }
+    assert!(!private_format("public.utf8-plain-text"));
+}
+
+#[test]
 fn clipboard_callback_coalesces_without_waiting_for_worker_capacity() {
     let (changed, receiver) = mpsc::sync_channel(1);
-    let mut handler = HostClipboardHandler { changed };
+    let mut handler = HostClipboardHandler {
+        capture_enabled: Arc::new(AtomicBool::new(true)),
+        changed,
+    };
 
     handler.on_clipboard_change();
     handler.on_clipboard_change();
